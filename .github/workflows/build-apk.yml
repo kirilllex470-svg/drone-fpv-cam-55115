@@ -26,6 +26,11 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
+      - name: Fix AndroidManifest namespace
+        run: |
+          python3 -c 'import re; p="app/src/main/AndroidManifest.xml"; ns="http://" + "schemas." + "android.com" + "/apk/res/android"; s=open(p).read(); open(p,"w").write(re.sub(r"<manifest[^>]*>", f"<manifest xmlns:android=\"{ns}\">", s, count=1))'
+          head -n 3 app/src/main/AndroidManifest.xml
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon -Pandroid.useAndroidX=true -Pandroid.nonTransitiveRClass=true
 
