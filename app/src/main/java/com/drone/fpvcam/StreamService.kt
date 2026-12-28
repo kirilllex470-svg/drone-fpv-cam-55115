@@ -136,19 +136,19 @@ class StreamService : Service(), LifecycleOwner {
     }
 
     private fun startH264Pipeline() {
-        val fmt = MediaFormat.createVideoFormat("video/avc", 1280, 720).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 1_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LATENCY, 0)
-            }
-        }
+val fmt = MediaFormat.createVideoFormat("video/avc", 1920, 1080).apply {
+    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+    setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000)
+    setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        setInteger(MediaFormat.KEY_LATENCY, 0)
+    }
+}
 
         val codec = MediaCodec.createEncoderByType("video/avc")
         codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
