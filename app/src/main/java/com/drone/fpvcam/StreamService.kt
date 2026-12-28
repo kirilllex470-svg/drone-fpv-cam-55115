@@ -12,6 +12,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Size
@@ -78,7 +79,7 @@ class StreamService : Service(), LifecycleOwner {
         }
         val notif = builder
             .setContentTitle("Drone FPV Cam работает")
-            .setContentText("H.264 UDP :5600 активен")
+            .setContentText("H.264 LR UDP :5600 активен")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .build()
 
@@ -137,7 +138,7 @@ class StreamService : Service(), LifecycleOwner {
     private fun startH264Pipeline() {
         val fmt = MediaFormat.createVideoFormat("video/avc", 1280, 720).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 1_800_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 1_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -185,13 +186,25 @@ class StreamService : Service(), LifecycleOwner {
     private fun startUdpSender(codec: MediaCodec, targetPort: Int) {
         Thread {
             try {
-                val sock = DatagramSocket()
+                val sock = DatagramSocket().apply {
+                    trafficClass = 0xB8
+                }
                 videoSocket = sock
                 val info = MediaCodec.BufferInfo()
-                val maxChunk = 1200
+                val maxChunk = 900
+                val syncParams = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                }
                 var frameId = 0
+                var lastSyncMs = System.currentTimeMillis()
 
                 while (running) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastSyncMs >= 350L) {
+                        lastSyncMs = now
+                        try { codec.setParameters(syncParams) } catch (_: Exception) {}
+                    }
+
                     val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                     if (outIdx < 0) continue
                     val outBuf = codec.getOutputBuffer(outIdx)
@@ -216,16 +229,22 @@ class StreamService : Service(), LifecycleOwner {
                             if (dst != null) {
                                 frameId++
                                 val total = (payload.size + maxChunk - 1) / maxChunk
-                                for (i in 0 until total) {
-                                    val start = i * maxChunk
-                                    val len = minOf(maxChunk, payload.size - start)
-                                    val pktBuf = ByteBuffer.allocate(8 + len)
-                                    pktBuf.putInt(frameId)
-                                    pktBuf.putShort(i.toShort())
-                                    pktBuf.putShort(total.toShort())
-                                    pktBuf.put(payload, start, len)
-                                    val raw = pktBuf.array()
-                                    sock.send(DatagramPacket(raw, raw.size, dst, targetPort))
+                                val copies = if (isKey) 2 else 1
+                                for (c in 0 until copies) {
+                                    for (i in 0 until total) {
+                                        val start = i * maxChunk
+                                        val len = minOf(maxChunk, payload.size - start)
+                                        val pktBuf = ByteBuffer.allocate(8 + len)
+                                        pktBuf.putInt(frameId)
+                                        pktBuf.putShort(i.toShort())
+                                        pktBuf.putShort(total.toShort())
+                                        pktBuf.put(payload, start, len)
+                                        val raw = pktBuf.array()
+                                        sock.send(DatagramPacket(raw, raw.size, dst, targetPort))
+                                    }
+                                    if (c == 0 && copies > 1) {
+                                        Thread.sleep(1L)
+                                    }
                                 }
                             }
                         }
