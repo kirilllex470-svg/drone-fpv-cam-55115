@@ -7,15 +7,18 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Size
+import android.view.Surface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -23,11 +26,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
-import java.io.BufferedReader
-import java.io.ByteArrayOutputStream
-import java.io.InputStreamReader
-import java.net.InetSocketAddress
-import java.net.ServerSocket
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -36,23 +38,27 @@ class StreamService : Service(), LifecycleOwner {
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
 
-    private val latestJpeg = AtomicReference<ByteArray?>(null)
     private val cameraExecutor = Executors.newSingleThreadExecutor()
-    private var serverSocket: ServerSocket? = null
+    private val viewerAddr = AtomicReference<InetAddress?>(null)
+
+    private var encoder: MediaCodec? = null
+    private var inputSurface: Surface? = null
+    private var cmdSocket: DatagramSocket? = null
+    private var videoSocket: DatagramSocket? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var camera: Camera? = null
 
     @Volatile private var running = true
-    @Volatile private var lastEncodeMs = 0L
+    @Volatile private var codecConfig: ByteArray = ByteArray(0)
 
     override fun onCreate() {
         super.onCreate()
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
         startInForeground()
         acquireLocks()
-        startHttpServer(8080)
-        startCamera()
+        startCommandListener(5601)
+        startH264Pipeline()
         lifecycleRegistry.currentState = Lifecycle.State.STARTED
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
     }
@@ -72,7 +78,7 @@ class StreamService : Service(), LifecycleOwner {
         }
         val notif = builder
             .setContentTitle("Drone FPV Cam работает")
-            .setContentText("Поток :8080/video активен")
+            .setContentText("H.264 UDP :5600 активен")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .build()
 
@@ -101,12 +107,61 @@ class StreamService : Service(), LifecycleOwner {
             acquire()
         }
     }
+    private fun startCommandListener(port: Int) {
+        Thread {
+            try {
+                val sock = DatagramSocket(port)
+                cmdSocket = sock
+                val buf = ByteArray(128)
+                while (running && !sock.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length).trim()
+                    if (msg == "HELLO") {
+                        viewerAddr.set(pkt.address)
+                    } else if (msg.startsWith("ZOOM:")) {
+                        val raw = msg.substringAfter("ZOOM:").toFloatOrNull() ?: 1.0f
+                        ContextCompat.getMainExecutor(this).execute {
+                            val zs = camera?.cameraInfo?.zoomState?.value
+                            val minZ = zs?.minZoomRatio ?: 1.0f
+                            val maxZ = zs?.maxZoomRatio ?: 4.0f
+                            camera?.cameraControl?.setZoomRatio(raw.coerceIn(minZ, maxZ))
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
 
-    private fun startCamera() {
+    private fun startH264Pipeline() {
+        val fmt = MediaFormat.createVideoFormat("video/avc", 1280, 720).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, 1_800_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LATENCY, 0)
+            }
+        }
+
+        val codec = MediaCodec.createEncoderByType("video/avc")
+        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val surface = codec.createInputSurface()
+        codec.start()
+        encoder = codec
+        inputSurface = surface
+
+        startUdpSender(codec, 5600)
+
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
-            val resolutionSelector = ResolutionSelector.Builder()
+            val res = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
                         Size(1280, 720),
@@ -115,98 +170,67 @@ class StreamService : Service(), LifecycleOwner {
                 )
                 .build()
 
-            val analysis = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            val preview = Preview.Builder()
+                .setResolutionSelector(res)
                 .build()
-
-            analysis.setAnalyzer(cameraExecutor) { image ->
-                image.use { proxy ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastEncodeMs < 80L) return@use
-                    lastEncodeMs = now
-
-                    val bitmap = proxy.toBitmap()
-                    val out = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out)
-                    bitmap.recycle()
-                    latestJpeg.set(out.toByteArray())
-                }
+            preview.setSurfaceProvider(cameraExecutor) { request ->
+                request.provideSurface(surface, cameraExecutor) {}
             }
 
             provider.unbindAll()
-            camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+            camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun startHttpServer(port: Int) {
+    private fun startUdpSender(codec: MediaCodec, targetPort: Int) {
         Thread {
             try {
-                serverSocket = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
-                }
+                val sock = DatagramSocket()
+                videoSocket = sock
+                val info = MediaCodec.BufferInfo()
+                val maxChunk = 1200
+                var frameId = 0
+
                 while (running) {
-                    val client = try {
-                        serverSocket?.accept() ?: break
-                    } catch (_: Exception) {
-                        break
-                    }
-                    Thread {
-                        client.use { sock ->
-                            sock.tcpNoDelay = true
-                            sock.sendBufferSize = 16 * 1024
-                            val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                            val requestLine = reader.readLine() ?: return@use
-                            while (true) {
-                                val line = reader.readLine() ?: break
-                                if (line.isEmpty()) break
+                    val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                    if (outIdx < 0) continue
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val chunk = ByteArray(info.size)
+                        outBuf.get(chunk)
+
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                        if (isConfig) {
+                            codecConfig = chunk
+                        } else {
+                            val payload = if (isKey && codecConfig.isNotEmpty()) {
+                                codecConfig + chunk
+                            } else {
+                                chunk
                             }
-
-                            val output = sock.getOutputStream()
-                            if (requestLine.startsWith("GET /zoom")) {
-                                val raw = Regex("v=([0-9.]+)").find(requestLine)?.groupValues?.get(1)?.toFloatOrNull() ?: 1.0f
-                                ContextCompat.getMainExecutor(this).execute {
-                                    val zoomState = camera?.cameraInfo?.zoomState?.value
-                                    val minZ = zoomState?.minZoomRatio ?: 1.0f
-                                    val maxZ = zoomState?.maxZoomRatio ?: 4.0f
-                                    camera?.cameraControl?.setZoomRatio(raw.coerceIn(minZ, maxZ))
-                                }
-                                val ok = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
-                                output.write(ok.toByteArray())
-                                output.flush()
-                                return@use
-                            }
-
-                            val header = (
-                                "HTTP/1.1 200 OK\r\n" +
-                                "Cache-Control: no-store, no-cache\r\n" +
-                                "Connection: close\r\n" +
-                                "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
-                            ).toByteArray()
-                            output.write(header)
-
-                            var lastSent: ByteArray? = null
-                            while (running && !sock.isClosed) {
-                                val frame = latestJpeg.get()
-                                if (frame != null && frame !== lastSent) {
-                                    lastSent = frame
-                                    val partHeader = (
-                                        "--frame\r\n" +
-                                        "Content-Type: image/jpeg\r\n" +
-                                        "Content-Length: ${frame.size}\r\n\r\n"
-                                    ).toByteArray()
-                                    output.write(partHeader)
-                                    output.write(frame)
-                                    output.write("\r\n".toByteArray())
-                                    output.flush()
-                                } else {
-                                    Thread.sleep(10)
+                            val dst = viewerAddr.get()
+                            if (dst != null) {
+                                frameId++
+                                val total = (payload.size + maxChunk - 1) / maxChunk
+                                for (i in 0 until total) {
+                                    val start = i * maxChunk
+                                    val len = minOf(maxChunk, payload.size - start)
+                                    val pktBuf = ByteBuffer.allocate(8 + len)
+                                    pktBuf.putInt(frameId)
+                                    pktBuf.putShort(i.toShort())
+                                    pktBuf.putShort(total.toShort())
+                                    pktBuf.put(payload, start, len)
+                                    val raw = pktBuf.array()
+                                    sock.send(DatagramPacket(raw, raw.size, dst, targetPort))
                                 }
                             }
                         }
-                    }.start()
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
                 }
             } catch (_: Exception) {
             }
@@ -220,7 +244,11 @@ class StreamService : Service(), LifecycleOwner {
     override fun onDestroy() {
         running = false
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
-        serverSocket?.close()
+        cmdSocket?.close()
+        videoSocket?.close()
+        try { encoder?.stop() } catch (_: Exception) {}
+        try { encoder?.release() } catch (_: Exception) {}
+        inputSurface?.release()
         cameraExecutor.shutdown()
         if (wifiLock?.isHeld == true) wifiLock?.release()
         if (wakeLock?.isHeld == true) wakeLock?.release()
